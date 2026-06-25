@@ -1,6 +1,10 @@
 #include "keyValStore.h"
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <sys/ipc.h>
+#include <sys/shm.h>
+#include <sys/sem.h>
 
 typedef struct {
     char key[MAX_KEY_LEN];
@@ -8,7 +12,60 @@ typedef struct {
     int used;
 } Entry;
 
-static Entry store[MAX_ENTRIES];
+// Zeiger auf den Store im Shared Memory
+static Entry* store = NULL;
+
+// ID der Semaphore (unser "Schlüssel" für Transaktionen)
+static int semid = -1;
+
+// Initialisiert Shared Memory UND Semaphore.
+// Wird EINMAL im Hauptprozess vor fork() aufgerufen.
+void store_init(void) {
+    // --- Shared Memory für den Store ---
+    int shmid = shmget(IPC_PRIVATE, sizeof(Entry) * MAX_ENTRIES, IPC_CREAT | 0666);
+    if (shmid < 0) {
+        perror("shmget failed");
+        exit(1);
+    }
+    store = (Entry*) shmat(shmid, NULL, 0);
+    if (store == (void*) -1) {
+        perror("shmat failed");
+        exit(1);
+    }
+    memset(store, 0, sizeof(Entry) * MAX_ENTRIES);
+
+    // --- Semaphore für Transaktionen ---
+    // Eine Semaphore mit Startwert 1 = "Schlüssel ist frei"
+    semid = semget(IPC_PRIVATE, 1, IPC_CREAT | 0666);
+    if (semid < 0) {
+        perror("semget failed");
+        exit(1);
+    }
+    // Startwert auf 1 setzen (Schlüssel verfügbar)
+    if (semctl(semid, 0, SETVAL, 1) < 0) {
+        perror("semctl failed");
+        exit(1);
+    }
+}
+
+// Sperrt den Zugriff (BEG): nimmt den Schlüssel.
+// Ist er weg, wartet der Prozess automatisch bis er frei wird.
+void store_lock(void) {
+    struct sembuf op;
+    op.sem_num = 0;
+    op.sem_op = -1;   // -1 = Schlüssel nehmen (runterzählen)
+    op.sem_flg = 0;
+    semop(semid, &op, 1);
+}
+
+// Gibt den Zugriff frei (END): legt den Schlüssel zurück.
+void store_unlock(void) {
+    struct sembuf op;
+    op.sem_num = 0;
+    op.sem_op = 1;    // +1 = Schlüssel zurücklegen (hochzählen)
+    op.sem_flg = 0;
+    semop(semid, &op, 1);
+}
 
 static int find_index(char* key) {
     for (int i = 0; i < MAX_ENTRIES; i++) {
